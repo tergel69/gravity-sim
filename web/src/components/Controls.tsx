@@ -1,153 +1,70 @@
-type Preset = 'solar' | 'binary' | 'figure8' | 'cluster' | 'galaxy';
+import { PRESETS, type Preset, type SimulationConfig } from '../../../server/src/physics/simulation.ts';
 
-interface SimSettings {
-  speed: number;
-  trailLength: number;
-  softening: number;
-  barnesHut: boolean;
-  barnesHutTheta: number;
-}
-
-interface ControlsProps {
-  running: boolean;
+interface Props {
   preset: Preset;
-  settings: SimSettings;
-  onToggleRunning: () => void;
-  onReset: () => void;
-  onPresetChange: (preset: Preset) => void;
-  onSettingChange: (key: keyof SimSettings, value: number | boolean) => void;
+  config: SimulationConfig;
+  enabled: boolean;
+  showReference: boolean;
+  mass: number;
+  onPreset: (preset: Preset) => void;
+  onConfig: (values: Partial<SimulationConfig>) => void;
+  onReference: (value: boolean) => void;
+  onMass: (value: number) => void;
 }
 
-const PRESETS: { value: Preset; label: string }[] = [
-  { value: 'solar', label: '☀️ Solar System' },
-  { value: 'binary', label: '⭐ Binary Stars' },
-  { value: 'figure8', label: '∞ Figure-8' },
-  { value: 'cluster', label: '🌌 Random Cluster' },
-  { value: 'galaxy', label: '💫 Galaxy Collision' },
-];
-
-function Controls({
-  running,
-  preset,
-  settings,
-  onToggleRunning,
-  onReset,
-  onPresetChange,
-  onSettingChange,
-}: ControlsProps) {
+export default function Controls({ preset, config, enabled, showReference, mass, onPreset, onConfig, onReference, onMass }: Props) {
   return (
-    <div style={{
-      height: '80px',
-      background: 'linear-gradient(to bottom, #1a1a2e, #16213e)',
-      borderTop: '1px solid #0f3460',
-      display: 'flex',
-      alignItems: 'center',
-      padding: '0 20px',
-      gap: '20px',
-      fontSize: '14px',
-    }}>
-      {/* Play/Pause button */}
-      <button
-        onClick={onToggleRunning}
-        style={{
-          padding: '8px 16px',
-          background: running ? '#e94560' : '#0f3460',
-          border: 'none',
-          borderRadius: '6px',
-          color: '#fff',
-          cursor: 'pointer',
-          fontWeight: 'bold',
-          minWidth: '80px',
-        }}
-      >
-        {running ? '⏸ Pause' : '▶ Play'}
-      </button>
-      
-      <button
-        onClick={onReset}
-        style={{
-          padding: '8px 16px',
-          background: '#0f3460',
-          border: 'none',
-          borderRadius: '6px',
-          color: '#fff',
-          cursor: 'pointer',
-        }}
-      >
-        🔄 Reset
-      </button>
-      
-      {/* Preset selector */}
-      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-        <label style={{ color: '#aaa' }}>Preset:</label>
-        <select
-          value={preset}
-          onChange={(e) => onPresetChange(e.target.value as Preset)}
-          style={{
-            padding: '6px 12px',
-            background: '#0f3460',
-            border: '1px solid #533483',
-            borderRadius: '4px',
-            color: '#fff',
-            cursor: 'pointer',
-          }}
-        >
-          {PRESETS.map(p => (
-            <option key={p.value} value={p.value}>{p.label}</option>
+    <aside className="instrument" aria-label="Simulation controls">
+      <section className="scenarios">
+        <h2>Scenarios</h2>
+        <div className="scenario-list">
+          {(Object.keys(PRESETS) as Preset[]).map((key) => (
+            <button key={key} type="button" disabled={!enabled} aria-pressed={preset === key} onClick={() => onPreset(key)}>
+              <strong>{PRESETS[key].label}</strong>
+              <small>{PRESETS[key].description}</small>
+            </button>
           ))}
-        </select>
-      </div>
-      
-      {/* Speed slider */}
-      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-        <label style={{ color: '#aaa' }}>Speed:</label>
-        <input
-          type="range"
-          min="1"
-          max="10"
-          value={settings.speed}
-          onChange={(e) => onSettingChange('speed', parseInt(e.target.value))}
-          style={{ width: '100px' }}
-        />
-        <span style={{ minWidth: '20px' }}>{settings.speed}</span>
-      </div>
-      
-      {/* Softening slider */}
-      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-        <label style={{ color: '#aaa' }}>Softening:</label>
-        <input
-          type="range"
-          min="0"
-          max="100"
-          value={settings.softening * 100}
-          onChange={(e) => onSettingChange('softening', parseInt(e.target.value) / 100)}
-          style={{ width: '100px' }}
-        />
-        <span style={{ minWidth: '30px' }}>{settings.softening.toFixed(2)}</span>
-      </div>
-      
-      {/* Barnes-Hut toggle */}
-      <button
-        onClick={() => onSettingChange('barnesHut', !settings.barnesHut)}
-        style={{
-          padding: '6px 12px',
-          background: settings.barnesHut ? '#533483' : '#0f3460',
-          border: '1px solid #533483',
-          borderRadius: '4px',
-          color: '#fff',
-          cursor: 'pointer',
-        }}
-      >
-        Barnes-Hut {settings.barnesHut ? 'ON' : 'OFF'}
-      </button>
-      
-      <div style={{ flex: 1 }} />
-      
-      <div style={{ color: '#aaa', fontSize: '12px' }}>
-        Click canvas to add bodies • Drag to pan • Scroll to zoom
-      </div>
-    </div>
+        </div>
+      </section>
+      <details className="physics-controls">
+        <summary>Physics and display</summary>
+        <div className="parameter-list">
+          <label className="parameter">
+            <span>Playback rate</span><output>{config.speed.toFixed(2)}×</output>
+            <input aria-label="Playback rate" type="range" disabled={!enabled} min={0.25} max={3} step={0.25}
+              value={config.speed} onChange={(event) => onConfig({ speed: Number(event.target.value) })} />
+          </label>
+          <label className="parameter">
+            <span>Trail samples</span><output>{config.trailLength}</output>
+            <input aria-label="Trail samples" type="range" disabled={!enabled} min={0} max={360} step={10}
+              value={config.trailLength} onChange={(event) => onConfig({ trailLength: Number(event.target.value) })} />
+          </label>
+          <label className="parameter">
+            <span>Force softening</span><output>{config.softening.toFixed(3)}</output>
+            <input aria-label="Force softening" type="range" disabled={!enabled} min={0} max={0.25} step={0.005}
+              value={config.softening} onChange={(event) => onConfig({ softening: Number(event.target.value) })} />
+          </label>
+          <label className="parameter">
+            <span>Mass of new bodies</span><output>{mass.toFixed(1)}</output>
+            <input aria-label="Mass of new bodies" type="range" disabled={!enabled} min={0.1} max={10} step={0.1}
+              value={mass} onChange={(event) => onMass(Number(event.target.value))} />
+          </label>
+          <label className="check-row">
+            <input type="checkbox" disabled={!enabled} checked={config.barnesHut} onChange={(event) => onConfig({ barnesHut: event.target.checked })} />
+            Use Barnes–Hut above 32 bodies
+          </label>
+          {config.barnesHut && <label className="parameter">
+            <span>Approximation tolerance</span><output>{config.barnesHutTheta.toFixed(2)}</output>
+            <input aria-label="Approximation tolerance" type="range" disabled={!enabled} min={0} max={1} step={0.05}
+              value={config.barnesHutTheta} onChange={(event) => onConfig({ barnesHutTheta: Number(event.target.value) })} />
+          </label>}
+          {preset === 'figure8' && <label className="check-row">
+            <input type="checkbox" checked={showReference} onChange={(event) => onReference(event.target.checked)} />
+            Show reference orbit
+          </label>}
+          <p>Velocity Verlet · fixed time step {config.dt.toFixed(4)}</p>
+        </div>
+      </details>
+    </aside>
   );
 }
-
-export default Controls;

@@ -1,246 +1,250 @@
-import { useRef, useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction } from 'react';
+import type { BodyData } from '../../../server/src/physics/simulation.ts';
 
-interface BodyData {
-  id: number;
-  mass: number;
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  radius: number;
-  trail: [number, number][];
-  active?: boolean;
-}
+type Point = [number, number];
+type Camera = { x: number; y: number; span: number };
+type Gesture = { id: number; x: number; y: number; start: Point; launch: boolean };
 
-interface SimulationCanvasProps {
+interface Props {
   bodies: BodyData[];
-  onCanvasClick: (x: number, y: number) => void;
-  fps: number;
-  bodyCount: number;
-  connected: boolean;
+  guide: Point[];
+  camera: Camera;
+  launchMode: boolean;
+  enabled: boolean;
+  onCamera: Dispatch<SetStateAction<Camera>>;
+  onLaunch: (x: number, y: number, vx: number, vy: number) => void;
+  onFrame: () => void;
 }
 
-interface Camera {
-  x: number;
-  y: number;
-  zoom: number;
-}
+const COLORS = ['#eac583', '#81c7ba', '#aebbec', '#e19c87', '#c8a4d5'];
+const GRID_STEPS = [0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200];
 
-function SimulationCanvas({ bodies, onCanvasClick, fps, bodyCount, connected }: SimulationCanvasProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [camera, setCamera] = useState<Camera>({ x: 2, y: 0, zoom: 150 });
-  const isDragging = useRef(false);
-  const lastMouse = useRef({ x: 0, y: 0 });
-  const frameRef = useRef(0);
+export default function SimulationCanvas({ bodies, guide, camera, launchMode, enabled, onCamera, onLaunch, onFrame }: Props) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const gesture = useRef<Gesture | null>(null);
+  const [box, setBox] = useState({ width: 800, height: 500, dpr: 1 });
+  const [aim, setAim] = useState<{ from: Point; to: Point } | null>(null);
 
-  // World to screen coordinates
-  const worldToScreen = (wx: number, wy: number, width: number, height: number) => {
-    const sx = width / 2 + (wx - camera.x) * camera.zoom;
-    const sy = height / 2 - (wy - camera.y) * camera.zoom; // Flip Y
-    return { sx, sy };
-  };
-
-  // Screen to world coordinates
-  const screenToWorld = (sx: number, sy: number, width: number, height: number) => {
-    const wx = (sx - width / 2) / camera.zoom + camera.x;
-    const wy = -(sy - height / 2) / camera.zoom + camera.y;
-    return { wx, wy };
-  };
-
-  // Draw simulation
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    
-    const width = canvas.width;
-    const height = canvas.height;
-    frameRef.current++;
-    
-    console.log(`🎨 Drawing ${bodies.length} bodies, frame ${frameRef.current}`);
-    
-    // Background with subtle gradient
-    const gradient = ctx.createRadialGradient(width/2, height/2, 0, width/2, height/2, width/2);
-    gradient.addColorStop(0, '#0a0a1a');
-    gradient.addColorStop(1, '#000005');
-    ctx.fillStyle = gradient;
-    ctx.fillRect(0, 0, width, height);
-    
-    // Draw subtle grid
-    ctx.strokeStyle = 'rgba(50, 50, 100, 0.1)';
-    ctx.lineWidth = 1;
-    const gridSize = camera.zoom * 2;
-    const offsetX = (-camera.x * camera.zoom) % gridSize;
-    const offsetY = (camera.y * camera.zoom) % gridSize;
-    
-    for (let x = offsetX; x < width; x += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-    for (let y = offsetY; y < height; y += gridSize) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-    
-    // Clear with slight fade for motion blur effect
-    // (This is handled by the background fill above)
-    
-    // Draw trails (from backend data)
-    bodies.forEach(body => {
-      if (!body.trail || body.trail.length < 2) return;
-      
-      ctx.beginPath();
-      ctx.lineWidth = 1.5;
-      
-      for (let i = 1; i < body.trail.length; i++) {
-        const { sx: sx1, sy: sy1 } = worldToScreen(body.trail[i-1][0], body.trail[i-1][1], width, height);
-        const { sx: sx2, sy: sy2 } = worldToScreen(body.trail[i][0], body.trail[i][1], width, height);
-        
-        const alpha = i / body.trail.length;
-        ctx.strokeStyle = `hsla(${(body.id * 60) % 360}, 70%, 60%, ${alpha * 0.6})`;
-        
-        ctx.beginPath();
-        ctx.moveTo(sx1, sy1);
-        ctx.lineTo(sx2, sy2);
-        ctx.stroke();
-      }
+    const element = canvas.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => {
+      const { width, height } = element.getBoundingClientRect();
+      setBox({ width, height, dpr: Math.min(window.devicePixelRatio || 1, 2) });
     });
-    
-    // Draw bodies
-    bodies.forEach(body => {
-      const { sx, sy } = worldToScreen(body.x, body.y, width, height);
-      const radius = Math.max(body.radius * camera.zoom, 3);
-      
-      // Strong glow effect
-      const gradient = ctx.createRadialGradient(sx, sy, 0, sx, sy, radius * 4);
-      const hue = (body.id * 60) % 360;
-      gradient.addColorStop(0, `hsla(${hue}, 100%, 90%, 1)`);
-      gradient.addColorStop(0.2, `hsla(${hue}, 90%, 60%, 0.8)`);
-      gradient.addColorStop(0.5, `hsla(${hue}, 80%, 50%, 0.3)`);
-      gradient.addColorStop(1, `hsla(${hue}, 60%, 30%, 0)`);
-      
-      ctx.beginPath();
-      ctx.arc(sx, sy, radius * 4, 0, Math.PI * 2);
-      ctx.fillStyle = gradient;
-      ctx.fill();
-      
-      // Core (bright center)
-      ctx.beginPath();
-      ctx.arc(sx, sy, radius, 0, Math.PI * 2);
-      ctx.fillStyle = `hsl(${hue}, 100%, 95%)`;
-      ctx.fill();
-      
-      // Body label
-      if (camera.zoom > 20) {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-        ctx.font = '10px monospace';
-        ctx.fillText(`#${body.id}`, sx + radius * 2, sy - radius * 2);
-      }
-    });
-    
-    // Show message if no bodies
-    if (bodies.length === 0) {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-      ctx.font = '18px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('Click ▶ Play or select a preset to start', width / 2, height / 2);
-      ctx.textAlign = 'left';
-    }
-    
-    // Draw FPS and body count
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-    ctx.font = '12px monospace';
-    ctx.fillText(`FPS: ${fps}`, 10, 20);
-    ctx.fillText(`Bodies: ${bodyCount}`, 10, 35);
-    ctx.fillText(`Zoom: ${camera.zoom.toFixed(0)}`, 10, 50);
-    
-    // Connection status
-    const statusColor = connected ? '#0f0' : '#f00';
-    ctx.fillStyle = statusColor;
-    ctx.beginPath();
-    ctx.arc(15, 70, 5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-    ctx.fillText(connected ? 'Connected' : 'Disconnected', 25, 74);
-  }, [bodies, camera, fps, bodyCount, worldToScreen]);
-
-  // Handle resize
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    
-    const resize = () => {
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight - 80; // Leave space for controls
-    };
-    
-    resize();
-    window.addEventListener('resize', resize);
-    return () => window.removeEventListener('resize', resize);
+    observer.observe(element);
+    return () => observer.disconnect();
   }, []);
 
-  // Mouse handlers
-  const handleMouseDown = (e: React.MouseEvent) => {
-    isDragging.current = true;
-    lastMouse.current = { x: e.clientX, y: e.clientY };
-  };
+  useEffect(() => {
+    const element = canvas.current;
+    if (!element) return;
+    function wheel(event: WheelEvent) {
+      if (!element) return;
+      event.preventDefault();
+      const bounds = element.getBoundingClientRect();
+      const size = Math.min(bounds.width, bounds.height);
+      if (!size) return;
+      const offsetX = event.clientX - bounds.left - bounds.width / 2;
+      const offsetY = event.clientY - bounds.top - bounds.height / 2;
+      const unit = event.deltaMode === 1 ? 12 : event.deltaMode === 2 ? bounds.height : 1;
+      const factor = Math.exp(Math.max(-0.65, Math.min(0.65, event.deltaY * unit / 500)));
+      onCamera((view) => {
+        const span = Math.max(0.15, Math.min(900, view.span * factor));
+        const shift = (view.span - span) / size;
+        return { x: view.x + offsetX * shift, y: view.y - offsetY * shift, span };
+      });
+    }
+    element.addEventListener('wheel', wheel, { passive: false });
+    return () => element.removeEventListener('wheel', wheel);
+  }, [onCamera]);
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!isDragging.current) return;
-    
-    const dx = e.clientX - lastMouse.current.x;
-    const dy = e.clientY - lastMouse.current.y;
-    
-    setCamera(prev => ({
-      ...prev,
-      x: prev.x - dx / prev.zoom,
-      y: prev.y + dy / prev.zoom,
-    }));
-    
-    lastMouse.current = { x: e.clientX, y: e.clientY };
-  };
+  const scale = Math.min(box.width, box.height) / camera.span;
 
-  const handleMouseUp = () => {
-    isDragging.current = false;
-  };
+  useEffect(() => {
+    const context = canvas.current?.getContext('2d');
+    if (!context || !scale) return;
+    const { width, height, dpr } = box;
+    const project = (x: number, y: number): Point => [
+      width / 2 + (x - camera.x) * scale,
+      height / 2 - (y - camera.y) * scale,
+    ];
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    context.fillStyle = '#141d26';
+    context.fillRect(0, 0, width, height);
 
-  const handleClick = (e: React.MouseEvent) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    
-    const { wx, wy } = screenToWorld(sx, sy, canvas.width, canvas.height);
-    onCanvasClick(wx, wy);
-  };
+    const unit = GRID_STEPS.find((step) => step * scale >= 44) ?? 200;
+    const spacing = unit * scale;
+    const [originX, originY] = project(0, 0);
+    context.beginPath();
+    context.strokeStyle = '#2a3846';
+    context.lineWidth = 1;
+    for (let x = originX % spacing; x < width; x += spacing) {
+      context.moveTo(x, 0);
+      context.lineTo(x, height);
+    }
+    for (let y = originY % spacing; y < height; y += spacing) {
+      context.moveTo(0, y);
+      context.lineTo(width, y);
+    }
+    context.stroke();
 
-  const handleWheel = (e: React.WheelEvent) => {
-    const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1;
-    setCamera(prev => ({
-      ...prev,
-      zoom: Math.max(5, Math.min(500, prev.zoom * zoomFactor)),
-    }));
-  };
+    context.beginPath();
+    context.strokeStyle = '#415463';
+    context.moveTo(0, originY);
+    context.lineTo(width, originY);
+    context.moveTo(originX, 0);
+    context.lineTo(originX, height);
+    context.stroke();
+
+    if (guide.length) {
+      context.strokeStyle = '#6b818e';
+      context.setLineDash([3, 6]);
+      context.beginPath();
+      guide.forEach(([x, y], index) => {
+        const [sx, sy] = project(x, y);
+        if (index) context.lineTo(sx, sy);
+        else context.moveTo(sx, sy);
+      });
+      context.stroke();
+      context.setLineDash([]);
+    }
+
+    for (const body of bodies) {
+      if (body.trail.length < 2) continue;
+      context.strokeStyle = COLORS[body.id % COLORS.length];
+      context.lineWidth = bodies.length > 32 ? 0.9 : 1.7;
+      context.globalAlpha = bodies.length > 32 ? 0.28 : 0.63;
+      context.beginPath();
+      body.trail.forEach(([x, y], index) => {
+        const [sx, sy] = project(x, y);
+        if (index) context.lineTo(sx, sy);
+        else context.moveTo(sx, sy);
+      });
+      context.stroke();
+    }
+
+    context.globalAlpha = 1;
+    for (const body of bodies) {
+      if (!Number.isFinite(body.x) || !Number.isFinite(body.y)) continue;
+      const [x, y] = project(body.x, body.y);
+      const radius = Math.max(bodies.length > 32 ? 1.8 : 5, Math.min(16, body.radius * scale));
+      context.fillStyle = COLORS[body.id % COLORS.length];
+      context.beginPath();
+      context.arc(x, y, radius, 0, 2 * Math.PI);
+      context.fill();
+      if (bodies.length <= 6) {
+        context.font = '12px Consolas, monospace';
+        context.fillStyle = '#d8e0e5';
+        context.fillText(String(body.id + 1), x + radius + 6, y - radius - 2);
+      }
+    }
+
+    if (aim) {
+      const [x, y] = project(...aim.from);
+      const [endX, endY] = project(...aim.to);
+      const angle = Math.atan2(endY - y, endX - x);
+      context.strokeStyle = '#f1d19d';
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(x, y, 5, 0, 2 * Math.PI);
+      context.moveTo(x, y);
+      context.lineTo(endX, endY);
+      if (Math.hypot(endX - x, endY - y) > 8) {
+        context.lineTo(endX - Math.cos(angle - 0.45) * 8, endY - Math.sin(angle - 0.45) * 8);
+        context.moveTo(endX, endY);
+        context.lineTo(endX - Math.cos(angle + 0.45) * 8, endY - Math.sin(angle + 0.45) * 8);
+      }
+      context.stroke();
+    }
+
+    context.fillStyle = '#acbac3';
+    context.font = '11px Consolas, monospace';
+    const startX = 18;
+    const baseline = height - 21;
+    context.strokeStyle = '#acbac3';
+    context.beginPath();
+    context.moveTo(startX, baseline - 4);
+    context.lineTo(startX, baseline);
+    context.lineTo(startX + spacing, baseline);
+    context.lineTo(startX + spacing, baseline - 4);
+    context.stroke();
+    context.fillText(unit + ' length units', startX, baseline + 13);
+  }, [aim, bodies, box, camera, guide, scale]);
+
+  function position(event: PointerEvent<HTMLCanvasElement>): Point {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return [camera.x + (event.clientX - bounds.left - box.width / 2) / scale,
+      camera.y - (event.clientY - bounds.top - box.height / 2) / scale];
+  }
+
+  function start(event: PointerEvent<HTMLCanvasElement>) {
+    if (!event.isPrimary || event.button !== 0 || !scale) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const point = position(event);
+    const launch = launchMode && enabled;
+    gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, start: point, launch };
+    if (launch) setAim({ from: point, to: point });
+  }
+
+  function move(event: PointerEvent<HTMLCanvasElement>) {
+    const active = gesture.current;
+    if (!active || active.id !== event.pointerId) return;
+    if (active.launch) {
+      setAim({ from: active.start, to: position(event) });
+    } else {
+      const dx = (event.clientX - active.x) / scale;
+      const dy = (event.clientY - active.y) / scale;
+      onCamera((view) => ({ ...view, x: view.x - dx, y: view.y + dy }));
+      active.x = event.clientX;
+      active.y = event.clientY;
+    }
+  }
+
+  function finish(event: PointerEvent<HTMLCanvasElement>, placed: boolean) {
+    const active = gesture.current;
+    if (!active || active.id !== event.pointerId) return;
+    gesture.current = null;
+    setAim(null);
+    if (placed && active.launch) {
+      const to = position(event);
+      const speedFactor = 1.25;
+      onLaunch(...active.start, (to[0] - active.start[0]) * speedFactor, (to[1] - active.start[1]) * speedFactor);
+    }
+  }
+
+  function handleKey(event: KeyboardEvent<HTMLCanvasElement>) {
+    const pan = camera.span / 10;
+    const keys: Record<string, Camera> = {
+      ArrowLeft: { ...camera, x: camera.x - pan }, ArrowRight: { ...camera, x: camera.x + pan },
+      ArrowUp: { ...camera, y: camera.y + pan }, ArrowDown: { ...camera, y: camera.y - pan },
+      '+': { ...camera, span: Math.max(0.15, camera.span / 1.25) },
+      '-': { ...camera, span: Math.min(900, camera.span * 1.25) },
+    };
+    if (keys[event.key]) { event.preventDefault(); onCamera(keys[event.key]); }
+    if (event.key === 'Home') { event.preventDefault(); onFrame(); }
+    if (event.key === 'Enter' && launchMode && enabled) {
+      event.preventDefault();
+      onLaunch(camera.x, camera.y, 0, 0);
+    }
+  }
 
   return (
     <canvas
-      ref={canvasRef}
-      style={{ width: '100%', height: '100%', cursor: isDragging.current ? 'grabbing' : 'crosshair' }}
-      onMouseDown={handleMouseDown}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onClick={handleClick}
-      onWheel={handleWheel}
+      ref={canvas}
+      className={launchMode ? 'orbital-field launch-field' : 'orbital-field'}
+      width={Math.round(box.width * box.dpr)}
+      height={Math.round(box.height * box.dpr)}
+      tabIndex={0}
+      role="application"
+      aria-label="Simulation field"
+      aria-describedby="field-help"
+      onPointerDown={start}
+      onPointerMove={move}
+      onPointerUp={(event) => finish(event, true)}
+      onPointerCancel={(event) => finish(event, false)}
+      onLostPointerCapture={(event) => finish(event, false)}
+      onKeyDown={handleKey}
     />
   );
 }
-
-export default SimulationCanvas;

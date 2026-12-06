@@ -1,370 +1,253 @@
-"""
-N-Body Gravity Simulation - Python Backend
-Uses FastAPI + WebSocket for real-time streaming
-"""
+"""Loopback HTTP and WebSocket service for Gravity Lab."""
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-import math
-import random
 import asyncio
+from dataclasses import asdict, replace
 import json
-from typing import Optional
-from pydantic import BaseModel
+from math import isfinite
+import os
+from urllib.parse import urlsplit
 
-app = FastAPI(title="Gravity Sim Python Backend")
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, Response
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+from simulation import DEFAULT_PRESET, PRESETS, Simulation
 
-# ===== Data Models =====
 
-class Body:
-    def __init__(self, id: int, mass: float, x: float, y: float, vx: float, vy: float, radius: float):
-        self.id = id
-        self.mass = mass
-        self.x = x
-        self.y = y
-        self.vx = vx
-        self.vy = vy
-        self.ax = 0.0
-        self.ay = 0.0
-        self.radius = radius
-        self.active = True
-        self.trail = []
-
-class SimulationConfig(BaseModel):
-    G: float = 1.0
-    softening: float = 0.01
-    dt: float = 0.001
-    trail_length: int = 200
-    barnes_hut: bool = False
-    barnes_hut_theta: float = 0.5
-
-# ===== Simulation Engine =====
-
-class Simulation:
-    def __init__(self):
-        self.bodies = []
-        self.next_id = 0
-        self.config = SimulationConfig()
-
-    def clear(self):
-        self.bodies = []
-        self.next_id = 0
-
-    def add_body(self, mass: float, x: float, y: float, vx: float, vy: float, radius: float) -> int:
-        body = Body(self.next_id, mass, x, y, vx, vy, radius)
-        self.next_id += 1
-        self.bodies.append(body)
-        return body.id
-
-    def remove_body(self, id: int):
-        self.bodies = [b for b in self.bodies if b.id != id]
-
-    def compute_forces(self):
-        # Reset accelerations
-        for body in self.bodies:
-            body.ax = 0.0
-            body.ay = 0.0
-
-        G = self.config.G
-        softening = self.config.softening
-
-        # Pairwise forces
-        for i in range(len(self.bodies)):
-            for j in range(i + 1, len(self.bodies)):
-                a = self.bodies[i]
-                b = self.bodies[j]
-
-                dx = b.x - a.x
-                dy = b.y - a.y
-                dist_sq = dx*dx + dy*dy + softening*softening
-                dist = math.sqrt(dist_sq)
-                force = G * a.mass * b.mass / dist_sq
-
-                fx = force * dx / dist
-                fy = force * dy / dist
-
-                a.ax += fx / a.mass
-                a.ay += fy / a.mass
-                b.ax -= fx / b.mass
-                b.ay -= fy / b.mass
-
-    def integrate(self):
-        dt = self.config.dt
-
-        # Velocity Verlet - Step 1: Update positions
-        for body in self.bodies:
-            body.x += body.vx * dt + 0.5 * body.ax * dt * dt
-            body.y += body.vy * dt + 0.5 * body.ay * dt * dt
-
-        # Store old accelerations
-        old_acc = [(b.ax, b.ay) for b in self.bodies]
-
-        # Step 2: Compute new accelerations
-        self.compute_forces()
-
-        # Step 3: Update velocities
-        for i, body in enumerate(self.bodies):
-            body.vx += 0.5 * (old_acc[i][0] + body.ax) * dt
-            body.vy += 0.5 * (old_acc[i][1] + body.ay) * dt
-
-    def handle_collisions(self):
-        to_remove = set()
-
-        for i in range(len(self.bodies)):
-            for j in range(i + 1, len(self.bodies)):
-                a = self.bodies[i]
-                b = self.bodies[j]
-
-                dx = b.x - a.x
-                dy = b.y - a.y
-                dist = math.sqrt(dx*dx + dy*dy)
-                min_dist = a.radius + b.radius
-
-                if dist < min_dist:
-                    # Merge (conserve momentum)
-                    total_mass = a.mass + b.mass
-                    a.vx = (a.mass * a.vx + b.mass * b.vx) / total_mass
-                    a.vy = (a.mass * a.vy + b.mass * b.vy) / total_mass
-                    a.x = (a.mass * a.x + b.mass * b.x) / total_mass
-                    a.y = (a.mass * a.y + b.mass * b.y) / total_mass
-                    a.mass = total_mass
-                    a.radius = (a.radius**3 + b.radius**3) ** (1/3)
-
-                    to_remove.add(b.id)
-
-        self.bodies = [b for b in self.bodies if b.id not in to_remove]
-
-    def update_trails(self):
-        for body in self.bodies:
-            body.trail.append((body.x, body.y))
-            if len(body.trail) > self.config.trail_length:
-                body.trail.pop(0)
-
-    def step(self):
-        self.compute_forces()
-        self.integrate()
-        self.handle_collisions()
-        self.update_trails()
-
-    def get_body_data(self):
-        return [
-            {
-                "id": b.id,
-                "mass": b.mass,
-                "x": b.x,
-                "y": b.y,
-                "vx": b.vx,
-                "vy": b.vy,
-                "radius": b.radius,
-                "trail": b.trail,
-            }
-            for b in self.bodies
-        ]
-
-    # ===== Presets =====
-
-    def load_solar_system(self):
-        self.clear()
-        self.config.G = 4 * math.pi * math.pi
-        self.config.softening = 0.01
-        self.config.dt = 0.0005
-
-        self.add_body(1.0, 0, 0, 0, 0, 0.05)  # Sun
-        self.add_body(1e-6, 0.39, 0, 0, 10.0, 0.01)  # Mercury
-        self.add_body(2e-6, 0.72, 0, 0, 8.2, 0.015)  # Venus
-        self.add_body(3e-6, 1.0, 0, 0, 6.28, 0.015)  # Earth
-        self.add_body(3e-7, 1.52, 0, 0, 5.1, 0.012)  # Mars
-        self.add_body(1e-3, 5.2, 0, 0, 2.5, 0.04)  # Jupiter
-
-    def load_binary_stars(self):
-        self.clear()
-        self.config.G = 1.0
-        self.config.softening = 0.01
-        self.config.dt = 0.001
-
-        self.add_body(1.0, -1, 0, 0, -0.7, 0.05)
-        self.add_body(1.0, 1, 0, 0, 0.7, 0.05)
-        self.add_body(1e-6, 0, 4, 0.6, 0, 0.02)
-
-    def load_figure8(self):
-        self.clear()
-        self.config.G = 1.0
-        self.config.softening = 0.001
-        self.config.dt = 0.0005
-
-        vx, vy = 0.347111, 0.532728
-        self.add_body(1.0, 0.97000436, -0.24308753, vx, vy, 0.03)
-        self.add_body(1.0, -0.97000436, 0.24308753, vx, vy, 0.03)
-        self.add_body(1.0, 0, 0, -2*vx, -2*vy, 0.03)
-
-    def load_random_cluster(self, count: int = 50):
-        self.clear()
-        self.config.G = 1.0
-        self.config.softening = 0.05
-        self.config.dt = 0.001
-
-        self.add_body(10.0, 0, 0, 0, 0, 0.2)
-
-        for _ in range(count):
-            x = random.uniform(-50, 50)
-            y = random.uniform(-50, 50)
-            vx = random.uniform(-0.5, 0.5)
-            vy = random.uniform(-0.5, 0.5)
-            mass = random.uniform(0.1, 1.0)
-            radius = random.uniform(0.02, 0.08)
-            self.add_body(mass, x, y, vx, vy, radius)
-
-    def load_galaxy_collision(self):
-        self.clear()
-        self.config.G = 1.0
-        self.config.softening = 0.1
-        self.config.dt = 0.002
-
-        # Galaxy 1
-        for _ in range(100):
-            self.add_body(
-                random.uniform(0.5, 2.0),
-                random.gauss(0, 10),
-                random.gauss(0, 10),
-                -0.3 + random.gauss(0, 0.1),
-                random.gauss(0, 0.1),
-                0.3
-            )
-
-        # Galaxy 2
-        for _ in range(100):
-            self.add_body(
-                random.uniform(0.5, 2.0),
-                random.gauss(80, 10),
-                random.gauss(0, 10),
-                -0.3 + random.gauss(0, 0.1),
-                random.gauss(0, 0.1),
-                0.3
-            )
-
-# ===== Server Setup =====
-
+app = FastAPI(title="Gravity Lab Python backend")
 sim = Simulation()
+sim.load_preset(DEFAULT_PRESET)
+preset = DEFAULT_PRESET
 running = False
+loop_task = None
+clients = set()
+send_lock = asyncio.Lock()
+MAX_MESSAGE = 8192
+
+
+def allowed_origin(origin):
+    if not origin or origin == os.environ.get("GRAVITY_ALLOWED_ORIGIN"):
+        return True
+    try:
+        url = urlsplit(origin)
+        return url.scheme in {"http", "https"} and url.hostname in {"localhost", "127.0.0.1", "::1"}
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def origin_check(request, call_next):
+    origin = request.headers.get("origin")
+    if not allowed_origin(origin):
+        return JSONResponse({"error": "Origin is not allowed"}, status_code=403)
+    response = Response(status_code=204) if request.method == "OPTIONS" else await call_next(request)
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Vary"] = "Origin"
+    return response
+
+
+def obj(value):
+    if not isinstance(value, dict):
+        raise ValueError("Expected an object")
+    return value
+
+
+def number(value, lo, hi, integer=False):
+    if type(value) not in (int, float) or not lo <= value <= hi or not isfinite(value):
+        raise ValueError("Number is outside the allowed range")
+    if integer:
+        if int(value) != value:
+            raise ValueError("Expected a whole number")
+        return int(value)
+    return value
+
+
+def configure(input_values):
+    ranges = {
+        "G": (0.01, 100), "softening": (0, 2), "dt": (0.0001, 0.02),
+        "trailLength": (0, 360), "barnesHutTheta": (0, 1), "speed": (0.25, 3),
+    }
+    changes = {
+        key: number(input_values[key], *bounds, integer=key == "trailLength")
+        for key, bounds in ranges.items() if key in input_values
+    }
+    if "barnesHut" in input_values:
+        if type(input_values["barnesHut"]) is not bool:
+            raise ValueError("Barnes–Hut must be on or off")
+        changes["barnesHut"] = input_values["barnesHut"]
+    sim.config = replace(sim.config, **changes)
+    for body in sim.bodies:
+        excess = len(body.trail) - sim.config.trailLength
+        if excess > 0:
+            del body.trail[:excess]
+
+
+def add_body(data):
+    return sim.add_body(
+        number(data.get("mass"), 0.001, 10000), number(data.get("x"), -5000, 5000),
+        number(data.get("y"), -5000, 5000), number(data.get("vx"), -100, 100),
+        number(data.get("vy"), -100, 100), number(data.get("radius"), 0, 10),
+    )
+
+
+def load(name):
+    global running, preset
+    if not isinstance(name, str) or name not in PRESETS:
+        raise ValueError("Unknown preset")
+    running = False
+    preset = name
+    sim.load_preset(name)
+
+
+def snapshot(kind="state"):
+    return dict(type=kind, preset=preset, bodies=sim.get_body_data(), config=asdict(sim.config), time=sim.time, running=running)
+
+
+async def publish():
+    if not clients:
+        return
+    async with send_lock:
+        data = snapshot()
+        targets = list(clients)
+        results = await asyncio.gather(
+            *(asyncio.wait_for(client.send_json(data), timeout=0.5) for client in targets),
+            return_exceptions=True,
+        )
+        for client, result in zip(targets, results):
+            if isinstance(result, Exception):
+                clients.discard(client)
+
+
+async def simulation_loop():
+    while running and clients:
+        ceiling = 32 if len(sim.bodies) > 32 else 180
+        count = max(1, min(ceiling, round(sim.config.speed * 0.8 / 30 / sim.config.dt)))
+        sim.advance(count)
+        await publish()
+        await asyncio.sleep(1 / 30)
+
+
+def execute(message):
+    global loop_task, running
+    command = message.get("type")
+    if command == "preset":
+        load(message.get("preset"))
+        return {"preset": preset, "bodies": len(sim.bodies)}
+    if command == "addBody":
+        return {"id": add_body(message)}
+    if command == "config":
+        configure(message)
+        return {"config": asdict(sim.config)}
+    if command == "reset":
+        load("empty")
+        return {}
+    if command == "step":
+        sim.advance(number(message.get("steps", 1), 1, 120, True))
+        return {"bodies": len(sim.bodies)}
+    if command == "play":
+        running = True
+        if loop_task is None or loop_task.done():
+            loop_task = asyncio.create_task(simulation_loop())
+        return {}
+    if command == "pause":
+        running = False
+        return {}
+    raise ValueError("Unknown command")
+
+
+async def read_json(request: Request):
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_MESSAGE:
+            raise HTTPException(413, "Request exceeds the size limit")
+    try:
+        return obj(json.loads(body)) if body else {}
+    except (ValueError, UnicodeError) as error:
+        raise HTTPException(400, "Invalid JSON request") from error
+
+
+async def execute_rest(message):
+    try:
+        result = execute(message)
+    except ValueError as error:
+        return JSONResponse({"error": str(error)}, status_code=400)
+    await publish()
+    return {"success": True, **result}
+
 
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "bodies": len(sim.bodies)}
 
-@app.post("/api/sim/{preset}")
-async def load_preset(preset: str):
-    presets = {
-        "solar": sim.load_solar_system,
-        "binary": sim.load_binary_stars,
-        "figure8": sim.load_figure8,
-        "cluster": sim.load_random_cluster,
-        "galaxy": sim.load_galaxy_collision,
-    }
-    if preset in presets:
-        presets[preset]()
-        return {"success": True, "preset": preset, "bodies": len(sim.bodies)}
-    return {"error": "Unknown preset"}
 
 @app.get("/api/sim/bodies")
 async def get_bodies():
     return sim.get_body_data()
 
+
+@app.post("/api/sim/add")
+async def post_body(request: Request):
+    return await execute_rest({**await read_json(request), "type": "addBody"})
+
+
+@app.post("/api/sim/config")
+async def post_config(request: Request):
+    return await execute_rest({**await read_json(request), "type": "config"})
+
+
 @app.post("/api/sim/step")
-async def step_simulation(steps: int = 1):
-    for _ in range(steps):
-        sim.step()
-    return {"success": True, "bodies": len(sim.bodies)}
+async def post_step(request: Request, steps: int | None = None):
+    message = await read_json(request)
+    if steps is not None and "steps" not in message:
+        message["steps"] = steps
+    return await execute_rest({**message, "type": "step"})
+
 
 @app.post("/api/sim/reset")
-async def reset():
-    sim.clear()
-    return {"success": True}
+async def post_reset():
+    return await execute_rest({"type": "reset"})
 
-# ===== WebSocket =====
+
+@app.post("/api/sim/{name}")
+async def post_preset(name: str):
+    return await execute_rest({"type": "preset", "preset": name})
+
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
     global running
-
-    # Send initial state
-    await websocket.send_json({
-        "type": "init",
-        "bodies": sim.get_body_data(),
-        "config": sim.config.model_dump(),
-    })
-
+    if not allowed_origin(websocket.headers.get("origin")) or len(clients) >= 12:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    await websocket.send_json(snapshot("init"))
+    clients.add(websocket)
     try:
         while True:
-            data = await websocket.receive_text()
-            msg = json.loads(data)
-            await handle_message(websocket, msg)
+            data = await websocket.receive()
+            if data["type"] == "websocket.disconnect":
+                break
+            try:
+                payload = data.get("text")
+                if not isinstance(payload, str) or len(payload.encode()) > MAX_MESSAGE:
+                    raise ValueError("Expected a small JSON text message")
+                execute(obj(json.loads(payload)))
+                await publish()
+            except ValueError as error:
+                async with send_lock:
+                    await websocket.send_json({"type": "error", "message": str(error)})
     except WebSocketDisconnect:
-        print("Client disconnected")
+        pass
+    finally:
+        clients.discard(websocket)
+        if not clients:
+            running = False
 
-async def handle_message(websocket: WebSocket, msg: dict):
-    global running
-
-    if msg["type"] == "preset":
-        presets = {
-            "solar": sim.load_solar_system,
-            "binary": sim.load_binary_stars,
-            "figure8": sim.load_figure8,
-            "cluster": sim.load_random_cluster,
-            "galaxy": sim.load_galaxy_collision,
-        }
-        if msg["preset"] in presets:
-            presets[msg["preset"]]()
-            await broadcast({"type": "state", "bodies": sim.get_body_data()})
-
-    elif msg["type"] == "addBody":
-        sim.add_body(msg["mass"], msg["x"], msg["y"], msg["vx"], msg["vy"], msg["radius"])
-        await broadcast({"type": "state", "bodies": sim.get_body_data()})
-
-    elif msg["type"] == "play":
-        running = True
-        asyncio.create_task(simulation_loop())
-
-    elif msg["type"] == "pause":
-        running = False
-
-    elif msg["type"] == "step":
-        steps = msg.get("steps", 1)
-        for _ in range(steps):
-            sim.step()
-        await broadcast({"type": "state", "bodies": sim.get_body_data()})
-
-    elif msg["type"] == "reset":
-        running = False
-        sim.clear()
-        await broadcast({"type": "state", "bodies": sim.get_body_data()})
-
-async def simulation_loop():
-    """Real-time simulation loop broadcasting to clients"""
-    while running:
-        for _ in range(5):  # steps per frame
-            sim.step()
-
-        await broadcast({
-            "type": "state",
-            "bodies": sim.get_body_data(),
-            "fps": 60,
-        })
-
-        await asyncio.sleep(1/60)  # 60 FPS
-
-async def broadcast(data: dict):
-    """Broadcast to all connected WebSocket clients"""
-    # Note: In production, track active connections
-    pass
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=3001)
+
+    uvicorn.run(app, host=os.environ.get("GRAVITY_HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "3002")), ws_max_size=MAX_MESSAGE)

@@ -1,17 +1,18 @@
-// ===== N-Body Physics Engine (TypeScript/Node.js) =====
-
-export interface Body {
+export interface BodyData {
   id: number;
   mass: number;
   x: number;
   y: number;
   vx: number;
   vy: number;
+  radius: number;
+  trail: [number, number][];
+}
+
+export interface Body extends BodyData {
   ax: number;
   ay: number;
-  radius: number;
   active: boolean;
-  trail: [number, number][];
 }
 
 export interface SimulationConfig {
@@ -21,351 +22,335 @@ export interface SimulationConfig {
   trailLength: number;
   barnesHut: boolean;
   barnesHutTheta: number;
+  speed: number;
+}
+
+export const MAX_BODIES = 256;
+export const DEFAULT_PRESET = 'figure8';
+export const FIGURE_EIGHT_PERIOD = 6.325914;
+
+export const PRESETS = {
+  figure8: {
+    label: 'Figure-eight',
+    description: 'Three equal masses follow one closed path in sequence.',
+    span: 3.3,
+  },
+  binary: {
+    label: 'Circular binary',
+    description: 'Two equal masses circle their shared center.',
+    span: 3.3,
+  },
+  cluster: {
+    label: 'Star cluster',
+    description: 'A seeded cloud of bodies falls around a central mass.',
+    span: 29,
+  },
+  galaxy: {
+    label: 'Galaxy encounter',
+    description: 'Two rotating disks approach in an idealized gravitational encounter.',
+    span: 57,
+  },
+  empty: {
+    label: 'Empty field',
+    description: 'Place bodies and give them a starting velocity to build your own system.',
+    span: 7,
+  },
+} as const;
+
+export type Preset = keyof typeof PRESETS;
+
+export function isPreset(value: unknown): value is Preset {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(PRESETS, value);
+}
+
+function defaults(): SimulationConfig {
+  return { G: 1, dt: 0.001, softening: 0.01, trailLength: 220, barnesHut: false, barnesHutTheta: 0.5, speed: 1 };
+}
+
+interface QuadNode {
+  x: number;
+  y: number;
+  side: number;
+  mass: number;
+  cx: number;
+  cy: number;
+  bodies: Body[];
+  children: QuadNode[];
+}
+
+function makeNode(bodies: Body[], x: number, y: number, side: number, depth = 0): QuadNode {
+  let mass = 0;
+  let weightedX = 0;
+  let weightedY = 0;
+  for (const body of bodies) {
+    mass += body.mass;
+    weightedX += body.mass * body.x;
+    weightedY += body.mass * body.y;
+  }
+  const node = { x, y, side, mass, cx: weightedX / mass, cy: weightedY / mass, bodies, children: [] as QuadNode[] };
+  if (bodies.length <= 4 || depth >= 24) return node;
+
+  const half = side / 2;
+  const groups: Body[][] = [[], [], [], []];
+  for (const b of bodies) {
+    const quadrant = Number(b.x >= x + half) + 2 * Number(b.y >= y + half);
+    groups[quadrant].push(b);
+  }
+  node.bodies = [];
+  node.children = groups.flatMap((group, index) => group.length
+    ? [makeNode(group, x + (index % 2) * half, y + Math.floor(index / 2) * half, half, depth + 1)]
+    : []);
+  return node;
+}
+
+function softenedFactor(distanceSquared: number, G: number) {
+  return distanceSquared > 0 ? G / (distanceSquared * Math.sqrt(distanceSquared)) : 0;
+}
+
+function treeAcceleration(node: QuadNode, body: Body, G: number, softeningSquared: number, theta: number) {
+  if (node.children.length === 0) {
+    for (const other of node.bodies) {
+      if (body === other) continue;
+      const dx = other.x - body.x;
+      const dy = other.y - body.y;
+      const factor = softenedFactor(dx * dx + dy * dy + softeningSquared, G) * other.mass;
+      body.ax += dx * factor;
+      body.ay += dy * factor;
+    }
+    return;
+  }
+
+  const dx = node.cx - body.x;
+  const dy = node.cy - body.y;
+  const distance = Math.hypot(dx, dy);
+  const contains = body.x >= node.x && body.x <= node.x + node.side && body.y >= node.y && body.y <= node.y + node.side;
+  if (!contains && distance > 0 && node.side / distance < theta) {
+    const factor = softenedFactor(distance * distance + softeningSquared, G) * node.mass;
+    body.ax += dx * factor;
+    body.ay += dy * factor;
+    return;
+  }
+  for (const child of node.children) treeAcceleration(child, body, G, softeningSquared, theta);
 }
 
 export class Simulation {
   bodies: Body[] = [];
-  config: SimulationConfig;
+  config = defaults();
+  time = 0;
   private nextId = 0;
-
-  constructor() {
-    this.config = {
-      G: 1.0,
-      softening: 0.01,
-      dt: 0.001,
-      trailLength: 200,
-      barnesHut: false,
-      barnesHutTheta: 0.5,
-    };
-  }
+  private checkInitialOverlaps = false;
 
   clear() {
     this.bodies = [];
     this.nextId = 0;
+    this.time = 0;
+    this.checkInitialOverlaps = false;
   }
 
   addBody(mass: number, x: number, y: number, vx: number, vy: number, radius: number): number {
-    const body: Body = {
-      id: this.nextId++,
-      mass, x, y, vx, vy,
-      ax: 0, ay: 0,
-      radius,
-      active: true,
-      trail: [],
-    };
-    this.bodies.push(body);
-    return body.id;
+    if (![mass, x, y, vx, vy, radius].every(Number.isFinite) || mass <= 0 || radius < 0) throw new Error('Invalid body');
+    if (this.bodies.length >= MAX_BODIES) throw new Error('The field is full');
+    const id = this.nextId++;
+    this.bodies.push({ id, mass, x, y, vx, vy, ax: 0, ay: 0, radius, active: true, trail: [[x, y]] });
+    this.checkInitialOverlaps = true;
+    return id;
   }
 
   removeBody(id: number) {
-    this.bodies = this.bodies.filter(b => b.id !== id);
+    this.bodies = this.bodies.filter((body) => body.id !== id);
   }
 
-  // ===== Physics Core =====
-
   computeForces() {
-    // Reset accelerations
-    for (const body of this.bodies) {
-      body.ax = 0;
-      body.ay = 0;
-    }
-
-    if (this.config.barnesHut && this.bodies.length > 50) {
-      this.computeForcesBarnesHut();
-    } else {
-      this.computeForcesDirect();
-    }
+    if (this.config.barnesHut && this.bodies.length > 32) this.computeForcesBarnesHut();
+    else this.computeForcesDirect();
   }
 
   computeForcesDirect() {
     const { G, softening } = this.config;
-
+    for (const body of this.bodies) { body.ax = 0; body.ay = 0; }
     for (let i = 0; i < this.bodies.length; i++) {
+      const a = this.bodies[i];
       for (let j = i + 1; j < this.bodies.length; j++) {
-        const a = this.bodies[i];
         const b = this.bodies[j];
-
         const dx = b.x - a.x;
         const dy = b.y - a.y;
-        const distSq = dx * dx + dy * dy + softening * softening;
-        const dist = Math.sqrt(distSq);
-        const force = G * a.mass * b.mass / distSq;
-
-        const fx = force * dx / dist;
-        const fy = force * dy / dist;
-
-        a.ax += fx / a.mass;
-        a.ay += fy / a.mass;
-        b.ax -= fx / b.mass;
-        b.ay -= fy / b.mass;
+        const factor = softenedFactor(dx * dx + dy * dy + softening * softening, G);
+        a.ax += dx * factor * b.mass;
+        a.ay += dy * factor * b.mass;
+        b.ax -= dx * factor * a.mass;
+        b.ay -= dy * factor * a.mass;
       }
     }
   }
 
   computeForcesBarnesHut() {
-    // Simplified Barnes-Hut (quadtree approximation)
-    const { G, softening, barnesHutTheta } = this.config;
-
-    // Build quadtree
-    const tree = this.buildQuadtree();
-
-    // Compute forces using tree
+    if (this.bodies.length === 0) return;
+    const xs = this.bodies.map(({ x }) => x);
+    const ys = this.bodies.map(({ y }) => y);
+    const x = Math.min(...xs) - 0.001;
+    const y = Math.min(...ys) - 0.001;
+    const side = Math.max(Math.max(...xs) - x, Math.max(...ys) - y) + 0.001;
+    const tree = makeNode(this.bodies, x, y, side);
     for (const body of this.bodies) {
-      let fx = 0, fy = 0;
-      this.computeForceFromTree(tree, body, barnesHutTheta, softening, (dfx, dfy) => {
-        fx += dfx;
-        fy += dfy;
-      });
-      body.ax = fx;
-      body.ay = fy;
-    }
-  }
-
-  buildQuadtree(): QuadTreeNode {
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const b of this.bodies) {
-      if (b.x < minX) minX = b.x;
-      if (b.x > maxX) maxX = b.x;
-      if (b.y < minY) minY = b.y;
-      if (b.y > maxY) maxY = b.y;
-    }
-
-    const size = Math.max(maxX - minX, maxY - minY) * 1.1 + 1;
-    const midX = (minX + maxX) / 2;
-    const midY = (minY + maxY) / 2;
-
-    return new QuadTreeNode(midX - size/2, midY - size/2, size);
-  }
-
-  computeForceFromTree(
-    node: QuadTreeNode,
-    body: Body,
-    theta: number,
-    softening: number,
-    callback: (fx: number, fy: number) => void
-  ) {
-    const dx = node.comX - body.x;
-    const dy = node.comY - body.y;
-    const distSq = dx * dx + dy * dy + softening * softening;
-    const dist = Math.sqrt(distSq);
-
-    if (node.isLeaf() || node.size / dist < theta) {
-      if (node.totalMass > 0 && dist > 0.001) {
-        const force = this.config.G * node.totalMass / distSq;
-        callback(force * dx / dist, force * dy / dist);
-      }
-      return;
-    }
-
-    for (const child of node.children) {
-      if (child && child.totalMass > 0) {
-        this.computeForceFromTree(child, body, theta, softening, callback);
-      }
+      body.ax = 0;
+      body.ay = 0;
+      treeAcceleration(tree, body, this.config.G, this.config.softening ** 2, this.config.barnesHutTheta);
     }
   }
 
   integrate(dt: number) {
-    // Velocity Verlet integration
-    // Step 1: Update positions
-    for (const body of this.bodies) {
+    const oldAccelerations = this.bodies.map((body) => {
       body.x += body.vx * dt + 0.5 * body.ax * dt * dt;
       body.y += body.vy * dt + 0.5 * body.ay * dt * dt;
-    }
-
-    // Store old accelerations
-    const oldAcc = this.bodies.map(b => ({ ax: b.ax, ay: b.ay }));
-
-    // Step 2: Compute new accelerations
+      return [body.ax, body.ay] as const;
+    });
     this.computeForces();
-
-    // Step 3: Update velocities
-    for (let i = 0; i < this.bodies.length; i++) {
-      const b = this.bodies[i];
-      b.vx += 0.5 * (oldAcc[i].ax + b.ax) * dt;
-      b.vy += 0.5 * (oldAcc[i].ay + b.ay) * dt;
-    }
+    this.bodies.forEach((body, i) => {
+      body.vx += 0.5 * (oldAccelerations[i][0] + body.ax) * dt;
+      body.vy += 0.5 * (oldAccelerations[i][1] + body.ay) * dt;
+    });
   }
 
   handleCollisions() {
-    const toRemove = new Set<number>();
-
+    let merged = false;
     for (let i = 0; i < this.bodies.length; i++) {
-      for (let j = i + 1; j < this.bodies.length; j++) {
-        const a = this.bodies[i];
+      const a = this.bodies[i];
+      let j = i + 1;
+      while (j < this.bodies.length) {
         const b = this.bodies[j];
-
+        const radius = a.radius + b.radius;
         const dx = b.x - a.x;
         const dy = b.y - a.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        const minDist = a.radius + b.radius;
-
-        if (dist < minDist) {
-          // Merge bodies (conserve momentum)
-          const totalMass = a.mass + b.mass;
-          a.vx = (a.mass * a.vx + b.mass * b.vx) / totalMass;
-          a.vy = (a.mass * a.vy + b.mass * b.vy) / totalMass;
-          a.x = (a.mass * a.x + b.mass * b.x) / totalMass;
-          a.y = (a.mass * a.y + b.mass * b.y) / totalMass;
-          a.mass = totalMass;
-          a.radius = Math.cbrt(a.radius ** 3 + b.radius ** 3);
-
-          toRemove.add(b.id);
+        if (dx * dx + dy * dy >= radius * radius) {
+          j++;
+          continue;
         }
+        const total = a.mass + b.mass;
+        a.vx = (a.vx * a.mass + b.vx * b.mass) / total;
+        a.vy = (a.vy * a.mass + b.vy * b.mass) / total;
+        a.x = (a.x * a.mass + b.x * b.mass) / total;
+        a.y = (a.y * a.mass + b.y * b.mass) / total;
+        a.mass = total;
+        a.radius = Math.cbrt(a.radius ** 3 + b.radius ** 3);
+        this.bodies.splice(j, 1);
+        merged = true;
       }
     }
+    return merged;
+  }
 
-    this.bodies = this.bodies.filter(b => !toRemove.has(b.id));
+  step(dt = this.config.dt, recordTrail = true) {
+    if (this.checkInitialOverlaps) this.handleCollisions();
+    this.computeForces();
+    this.integrate(dt);
+    this.checkInitialOverlaps = this.handleCollisions();
+    this.time += dt;
+    if (recordTrail) this.updateTrails();
+  }
+
+  advance(steps: number) {
+    for (let i = 0; i < steps; i++) this.step(undefined, i === steps - 1);
   }
 
   updateTrails() {
     for (const body of this.bodies) {
-      body.trail.push([body.x, body.y]);
-      if (body.trail.length > this.config.trailLength) {
-        body.trail.shift();
-      }
+      if (this.config.trailLength > 0) body.trail.push([body.x, body.y]);
+      const excess = body.trail.length - this.config.trailLength;
+      if (excess > 0) body.trail.splice(0, excess);
     }
   }
 
-  step(dt?: number) {
-    const stepDt = dt ?? this.config.dt;
-    this.computeForces();
-    this.integrate(stepDt);
-    this.handleCollisions();
-    this.updateTrails();
-  }
-
-  getBodyData() {
-    return this.bodies.map(b => ({
-      id: b.id,
-      mass: b.mass,
-      x: b.x,
-      y: b.y,
-      vx: b.vx,
-      vy: b.vy,
-      radius: b.radius,
-      trail: b.trail,
+  getBodyData(): BodyData[] {
+    return this.bodies.map(({ id, mass, x, y, vx, vy, radius, trail }) => ({
+      id, mass, x, y, vx, vy, radius, trail: [...trail],
     }));
   }
 
-  // ===== Presets =====
-
-  loadSolarSystem() {
+  loadPreset(preset: Preset) {
+    const speed = this.config.speed;
+    const trailLength = this.config.trailLength;
     this.clear();
-    this.config.G = 4 * Math.PI * Math.PI;
-    this.config.softening = 0.01;
-    this.config.dt = 0.0005;
-
-    this.addBody(1.0, 0, 0, 0, 0, 0.05); // Sun
-    this.addBody(1e-6, 0.39, 0, 0, 10.0, 0.01); // Mercury
-    this.addBody(2e-6, 0.72, 0, 0, 8.2, 0.015); // Venus
-    this.addBody(3e-6, 1.0, 0, 0, 6.28, 0.015); // Earth
-    this.addBody(3e-7, 1.52, 0, 0, 5.1, 0.012); // Mars
-    this.addBody(1e-3, 5.2, 0, 0, 2.5, 0.04); // Jupiter
-  }
-
-  loadBinaryStars() {
-    this.clear();
-    this.config.G = 1.0;
-    this.config.softening = 0.01;
-    this.config.dt = 0.001;
-
-    this.addBody(1.0, -1, 0, 0, -0.7, 0.05);
-    this.addBody(1.0, 1, 0, 0, 0.7, 0.05);
-    this.addBody(1e-6, 0, 4, 0.6, 0, 0.02);
+    this.config = { ...defaults(), speed, trailLength };
+    switch (preset) {
+      case 'figure8': this.loadFigure8(); break;
+      case 'binary': this.loadBinaryStars(); break;
+      case 'cluster': this.loadRandomCluster(); break;
+      case 'galaxy': this.loadGalaxyCollision(); break;
+    }
   }
 
   loadFigure8() {
     this.clear();
-    this.config.G = 1.0;
-    this.config.softening = 0.001;
-    this.config.dt = 0.0005;
-
-    const vx = 0.347111, vy = 0.532728;
-    this.addBody(1.0, 0.97000436, -0.24308753, vx, vy, 0.03);
-    this.addBody(1.0, -0.97000436, 0.24308753, vx, vy, 0.03);
-    this.addBody(1.0, 0, 0, -2*vx, -2*vy, 0.03);
+    Object.assign(this.config, { G: 1, softening: 0, dt: 0.0005, barnesHut: false });
+    const vx = 0.466203685;
+    const vy = 0.43236573;
+    this.addBody(1, 0.97000436, -0.24308753, vx, vy, 0.025);
+    this.addBody(1, -0.97000436, 0.24308753, vx, vy, 0.025);
+    this.addBody(1, 0, 0, -2 * vx, -2 * vy, 0.025);
   }
 
-  loadRandomCluster(count: number = 50) {
+  loadBinaryStars() {
     this.clear();
-    this.config.G = 1.0;
-    this.config.softening = 0.05;
-    this.config.dt = 0.001;
+    Object.assign(this.config, { G: 1, softening: 0, dt: 0.001, barnesHut: false });
+    this.addBody(1, -1, 0, 0, -0.5, 0.045);
+    this.addBody(1, 1, 0, 0, 0.5, 0.045);
+  }
 
-    this.addBody(10.0, 0, 0, 0, 0, 0.2);
-
+  loadRandomCluster(count = 60) {
+    this.clear();
+    Object.assign(this.config, { G: 1, softening: 0.1, dt: 0.004, barnesHut: true });
+    const random = seeded(201);
+    this.addBody(25, 0, 0, 0, 0, 0.33);
     for (let i = 0; i < count; i++) {
-      const x = (Math.random() - 0.5) * 100;
-      const y = (Math.random() - 0.5) * 100;
-      const vx = (Math.random() - 0.5);
-      const vy = (Math.random() - 0.5);
-      const mass = 0.1 + Math.random() * 0.9;
-      const radius = 0.02 + Math.random() * 0.06;
-      this.addBody(mass, x, y, vx, vy, radius);
+      const a = random() * Math.PI * 2;
+      const r = 1 + Math.sqrt(random()) * 10;
+      const v = 0.7 * Math.sqrt(25 / r) * (0.7 + random() * 0.6);
+      this.addBody(0.15 + random() * 0.6, Math.cos(a) * r, Math.sin(a) * r, -Math.sin(a) * v, Math.cos(a) * v, 0.035);
     }
   }
 
   loadGalaxyCollision() {
     this.clear();
-    this.config.G = 1.0;
-    this.config.softening = 0.1;
-    this.config.dt = 0.002;
-
-    // Galaxy 1
-    for (let i = 0; i < 100; i++) {
-      this.addBody(
-        0.5 + Math.random() * 1.5,
-        gaussRandom(0, 10),
-        gaussRandom(0, 10),
-        -0.3 + gaussRandom(0, 0.1),
-        gaussRandom(0, 0.1),
-        0.3
-      );
-    }
-
-    // Galaxy 2
-    for (let i = 0; i < 100; i++) {
-      this.addBody(
-        0.5 + Math.random() * 1.5,
-        gaussRandom(80, 10),
-        gaussRandom(0, 10),
-        -0.3 + gaussRandom(0, 0.1),
-        gaussRandom(0, 0.1),
-        0.3
-      );
+    Object.assign(this.config, { G: 1, softening: 0.25, dt: 0.008, barnesHut: true });
+    const random = seeded(407);
+    for (const side of [-1, 1]) {
+      const cx = side * 16;
+      const cy = side * 3;
+      const drift = -side * 2.5;
+      this.addBody(125, cx, cy, drift, 0, 0.48);
+      for (let i = 0; i < 75; i++) {
+        const a = random() * Math.PI * 2;
+        const r = 2 + Math.sqrt(random()) * 8;
+        const v = side * Math.sqrt(125 / r);
+        this.addBody(0.15 + random() * 0.25, cx + Math.cos(a) * r, cy + Math.sin(a) * r, drift - Math.sin(a) * v, Math.cos(a) * v, 0.045);
+      }
     }
   }
 }
 
-// ===== Quadtree for Barnes-Hut =====
-
-class QuadTreeNode {
-  x: number;
-  y: number;
-  size: number;
-  totalMass = 0;
-  comX = 0;
-  comY = 0;
-  bodyIndex = -1;
-  children: (QuadTreeNode | null)[] = [null, null, null, null];
-
-  constructor(x: number, y: number, size: number) {
-    this.x = x;
-    this.y = y;
-    this.size = size;
-  }
-
-  isLeaf(): boolean {
-    return this.children[0] === null;
-  }
+function seeded(seed: number) {
+  let state = seed;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
 }
 
-// ===== Utility =====
-
-function gaussRandom(mean: number, std: number): number {
-  let u = 0, v = 0;
-  while (u === 0) u = Math.random();
-  while (v === 0) v = Math.random();
-  const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
-  return mean + z * std;
+export function measure(bodies: BodyData[], config: Pick<SimulationConfig, 'G' | 'softening'>) {
+  let energy = 0;
+  let px = 0;
+  let py = 0;
+  let totalMass = 0;
+  for (const [index, a] of bodies.entries()) {
+    totalMass += a.mass;
+    px += a.mass * a.vx;
+    py += a.mass * a.vy;
+    energy += 0.5 * a.mass * (a.vx * a.vx + a.vy * a.vy);
+    for (let j = index + 1; j < bodies.length; j++) {
+      const b = bodies[j];
+      const r = Math.hypot(a.x - b.x, a.y - b.y, config.softening);
+      if (r) energy -= config.G * a.mass * b.mass / r;
+    }
+  }
+  return { energy, momentum: Math.hypot(px, py), totalMass };
 }
